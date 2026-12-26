@@ -31,10 +31,11 @@ const hub = {
     throw new Error('unexpected ' + method)
   },
 }
-const api = createCodexSubagents({ hub, cwd: '/TMP/cwd', threadId: () => parent, nextSeq: (() => { let n = 100; return () => ++n })(), emit: batch => events.push(...batch), now: () => 1 })
+const api = createCodexSubagents({ hub, rootPage: { limit: 20, sortDirection: 'desc', itemsView: 'summary' }, cwd: '/TMP/cwd', threadId: () => parent, nextSeq: (() => { let n = 100; return () => ++n })(), emit: batch => events.push(...batch), now: () => 1 })
 api.notification(NOTIFY.itemStarted, { threadId: child, item: { type: 'agentMessage', id: 'a1', text: 'live child' } })
 await new Promise(resolve => setImmediate(resolve))
 check('child traffic is consumed and metadata is validated before delivery', calls.some(call => call.method === CLIENT.threadRead))
+check('child discovery respects compact parent history', calls.find(call => call.method === CLIENT.threadTurnsList && call.params.threadId === parent)?.params.itemsView === 'summary')
 const start = events.find(event => event.type === 'subagent.start')
 check('unknown child gets a stable subagent start after ownership validation', start?.type === 'subagent.start' && start.agentId === child)
 const page = await api.capability.history!(child, { count: 20, skipFromStart: 0 })

@@ -1,10 +1,11 @@
 /**
  * The replay seed of a resumed thread (docs/codex-backend-design.md §5.12):
- * the newest page of turns, which `thread/resume` returns in full when asked
- * (`initialTurnsPage` with `itemsView: 'full'`, C0 V4), oldest first through
- * the shared replay. A single asynchronously prefetched page makes the
+ * the shared replay orders the newest page of turns oldest first.
+ * A single asynchronously prefetched page makes the
  * transcript capability synchronous; live numbering is never touched by it.
  */
+import { statSync } from 'node:fs'
+import { MAX_LINE_BYTES } from '../rpc/transport.js'
 import type { SessionCapabilities } from '../../../agent/capabilities.js'
 import type { AgentEvent, AgentEventOf } from '../../../agent/events.js'
 import { codexText } from '../text.js'
@@ -19,6 +20,22 @@ export const HISTORY_PAGE_TURNS = 20
 
 /** The `initialTurnsPage` request of `thread/resume`. */
 export const INITIAL_TURNS_PAGE = { limit: HISTORY_PAGE_TURNS, sortDirection: 'desc', itemsView: 'full' } as const
+
+const SUMMARY_PAGE = { ...INITIAL_TURNS_PAGE, itemsView: 'summary' } as const
+export type HistoryPage = typeof INITIAL_TURNS_PAGE | typeof SUMMARY_PAGE
+
+/** A turn count alone cannot bound tool output. Keep headroom for JSON
+ * expansion and use Codex's display summaries for large or compressed logs.
+ * No path is normal for ephemeral threads and older servers. */
+export function historyPageFor(path: string | undefined): HistoryPage {
+  if (!path) return INITIAL_TURNS_PAGE
+  if (path.endsWith('.zst')) return SUMMARY_PAGE
+  try {
+    return statSync(path).size >= MAX_LINE_BYTES / 2 ? SUMMARY_PAGE : INITIAL_TURNS_PAGE
+  } catch {
+    return SUMMARY_PAGE
+  }
+}
 
 /** The resume answer's first page as events (advancing `ctx`), and the
  *  cursor of the next older page. */
@@ -48,6 +65,7 @@ export interface CodexTranscriptHistoryDeps {
   readonly threadId: string
   readonly cwd: string
   readonly response: Rec
+  readonly page?: HistoryPage
   /** Only initial replay advances the live translator context. */
   readonly ctx: ItemContext
   readonly notice?: (event: AgentEventOf<'notice'>) => void
@@ -56,7 +74,7 @@ export interface CodexTranscriptHistoryDeps {
 const RECORD_TURNS_LIMIT = 1000
 const RECORD_CHARS_LIMIT = 64 * 1024 * 1024
 
-/** A synchronous bounded record over native full items, with one older page
+/** A synchronous bounded record over native history pages, with one older page
  * ready ahead of the user. No I/O, decoding, or live seq changes on older(). */
 export function createCodexTranscriptHistory(deps: CodexTranscriptHistoryDeps): CodexTranscriptHistory {
   let loaded: Rec[] = []
@@ -108,7 +126,7 @@ export function createCodexTranscriptHistory(deps: CodexTranscriptHistoryDeps): 
     const gen = generation
     const controller = new AbortController()
     abort = controller
-    const request = deps.hub.call(CLIENT.threadTurnsList, { threadId: deps.threadId, cursor: before, limit: HISTORY_PAGE_TURNS, sortDirection: 'desc', itemsView: 'full' }, { signal: controller.signal })
+    const request = deps.hub.call(CLIENT.threadTurnsList, { threadId: deps.threadId, cursor: before, ...(deps.page ?? INITIAL_TURNS_PAGE) }, { signal: controller.signal })
     const task = request.then(answer => {
       if (closed || generation !== gen) return
       const page = rec(answer)
