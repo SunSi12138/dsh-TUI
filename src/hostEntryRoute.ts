@@ -4,31 +4,15 @@
  * with the profile patch's Config row, which only it can afford to read.
  */
 import { existsSync, readFileSync } from 'node:fs'
-import { ACP_BUILTIN_PRESET_IDS } from './adapter/ports/acp-backends.js'
-import { isBackendIdSyntax } from './agent/backend-manifest.js'
-import { readCustomAcpBackendIds } from './acpBackendsStore.js'
 import { BUILTIN_BACKEND_IDS, KERNEL_SWITCH_HANDOFF_ENV, parseBackendId, readKernelPrefs, resolveRememberedBackend, type KernelBackendId } from './kernelPrefs.js'
 import { profilePatchPath, readProfileTuiSettings } from './tuiSettingsFile.js'
 
 type BackendMembershipCheck = (value: unknown) => value is KernelBackendId
 
-const STATIC_STAGE1_BACKEND_IDS: ReadonlySet<string> = new Set<string>([
-  ...BUILTIN_BACKEND_IDS,
-  ...ACP_BUILTIN_PRESET_IDS,
-])
+const isBuiltinBackend: BackendMembershipCheck = (value: unknown): value is KernelBackendId =>
+  typeof value === 'string' && (BUILTIN_BACKEND_IDS as readonly string[]).includes(value)
 
-function createStage1BackendCheck(customAcpFile?: string): BackendMembershipCheck {
-  let customIds: ReadonlySet<string> | undefined
-  return (value: unknown): value is KernelBackendId => {
-    if (typeof value !== 'string') return false
-    if (STATIC_STAGE1_BACKEND_IDS.has(value)) return true
-    if (!isBackendIdSyntax(value)) return false
-    customIds ??= new Set(readCustomAcpBackendIds(customAcpFile))
-    return customIds.has(value)
-  }
-}
-
-let registeredBackendCheck: BackendMembershipCheck | undefined
+let registeredBackendCheck: BackendMembershipCheck = isBuiltinBackend
 
 /**
  * Installed by `src/dsh-adapter/backend-registry.ts` once loaded so post-assembly
@@ -39,15 +23,10 @@ export function setBackendMembershipCheck(check: BackendMembershipCheck): void {
   registeredBackendCheck = check
 }
 
-function membershipCheck(customAcpFile?: string): BackendMembershipCheck {
-  if (customAcpFile !== undefined) return createStage1BackendCheck(customAcpFile)
-  return registeredBackendCheck ?? createStage1BackendCheck()
-}
-
-function parseRegisteredBackendChoice(value: unknown, isKnown: BackendMembershipCheck): KernelBackendId | undefined {
+function parseRegisteredBackendChoice(value: unknown): KernelBackendId | undefined {
   if (typeof value !== 'string') return undefined
   const id = value.trim().toLowerCase()
-  return isKnown(id) ? id : undefined
+  return registeredBackendCheck(id) ? id : undefined
 }
 
 /** The profile the launcher would have started (`dsh --profile <name>`). */
@@ -66,11 +45,7 @@ const ENV_BACKEND_EXPRESSION = /^\s*process\.env\.DSH_TUI_BACKEND\s*(?:(?:\|\||\
  *  row a DSH composition would read). `'dynamic'`: a `!!js` expression only
  *  the profile's own Loader can evaluate; one that only forwards
  *  DSH_TUI_BACKEND is no pin. */
-export function configuredBackend(
-  profile: string,
-  patchFile: string = profilePatchPath(profile),
-  customAcpFile?: string,
-): KernelBackendId | 'dynamic' | undefined {
+export function configuredBackend(profile: string, patchFile: string = profilePatchPath(profile)): KernelBackendId | 'dynamic' | undefined {
   // Most patches never mention it: skip the YAML parse then.
   try {
     if (!existsSync(patchFile) || !readFileSync(patchFile, 'utf8').includes('backend')) return undefined
@@ -81,7 +56,7 @@ export function configuredBackend(
   const backend = readProfileTuiSettings(patchFile, ['backend'], expressions)?.backend
   const expression = expressions.get('backend')
   if (expression !== undefined) return ENV_BACKEND_EXPRESSION.test(expression) ? undefined : 'dynamic'
-  return parseRegisteredBackendChoice(backend, membershipCheck(customAcpFile))
+  return parseRegisteredBackendChoice(backend)
 }
 
 /** Whether the entry hands this launch to `dsh --profile`: a dynamic Config
@@ -96,16 +71,14 @@ export function delegatesToProfile(configured: KernelBackendId | 'dynamic' | und
 export function entryKernel(env: NodeJS.ProcessEnv = process.env, input: {
   readonly configured?: KernelBackendId | 'dynamic'
   readonly memoryFile?: string
-  readonly customAcpFile?: string
 } = {}): KernelBackendId {
   const handoff = parseBackendId(env[KERNEL_SWITCH_HANDOFF_ENV])
   const memory = readKernelPrefs(input.memoryFile).backend
-  const isKnown = membershipCheck(input.customAcpFile)
   return resolveRememberedBackend({
     ...(handoff === undefined ? {} : { handoff }),
     ...(input.configured === undefined || input.configured === 'dynamic' ? {} : { configured: input.configured }),
     envRaw: env.DSH_TUI_BACKEND,
-    envKnown: isKnown,
-    memory: isKnown(memory) ? memory : undefined,
+    envKnown: registeredBackendCheck,
+    memory: registeredBackendCheck(memory) ? memory : undefined,
   })
 }

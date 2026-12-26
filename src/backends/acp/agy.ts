@@ -3,11 +3,15 @@ import { join } from 'node:path'
 import type { BackendHost } from '../../agent/backend.js'
 import type { TodoPanelItem } from '../../agent/index.js'
 import { writeFileAtomic } from '../shared/atomic-file.js'
-import { acpBypassMode, type AcpBypassMode, type AcpPickedSettings } from './config.js'
+import type { AcpBypassMode, AcpPickedSettings } from './config.js'
+import { acpText } from './text.js'
 
 /** agy answers no permission request in this mode: this client allows each one. */
 export function agyBypassMode(host: BackendHost): AcpBypassMode {
-  return acpBypassMode(host.locale())
+  return {
+    option: { id: 'bypassPermissions', label: acpText(host.locale(), 'agy-mode-bypass'), description: acpText(host.locale(), 'agy-mode-bypass-desc') },
+    under: 'auto',
+  }
 }
 
 // Keep explicit choices for a conversation across process changes, newest last.

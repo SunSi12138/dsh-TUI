@@ -90,7 +90,7 @@ export function createChannelActionMethods(
   getReadyActions: () => ChannelActionDelegates,
 ): ChannelActionMethods {
   return {
-    commandCompletions: (input, cursor) => getReadyActions().commandCompletions(input, cursor),
+    commandCompletions: input => getReadyActions().commandCompletions(input),
     loadOlder: () => getReadyActions().loadOlder(),
     rewindTo: (row, mode = null) => getReadyActions().rewindTo(row, mode),
     rewindToNode: (sessionId, seq, mode = 'rewind') => getReadyActions().rewindToNode(sessionId, seq, mode),

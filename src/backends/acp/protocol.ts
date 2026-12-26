@@ -21,8 +21,6 @@ export interface AcpAuthMethod {
   readonly description?: string
   /** Missing type means agent-owned authenticate; terminal methods use a separate process. */
   readonly type?: string
-  /** CLI arguments for `type === 'terminal'` methods. */
-  readonly args?: readonly string[]
   readonly _meta?: Readonly<Record<string, unknown>> | null
 }
 
@@ -31,7 +29,7 @@ export interface AcpInitializeResult {
   readonly agentCapabilities?: {
     readonly loadSession?: boolean
     readonly promptCapabilities?: { readonly image?: boolean; readonly audio?: boolean; readonly embeddedContext?: boolean }
-    readonly sessionCapabilities?: { readonly list?: unknown; readonly resume?: unknown; readonly fork?: unknown }
+    readonly sessionCapabilities?: { readonly list?: unknown; readonly resume?: unknown }
     readonly auth?: { readonly logout?: unknown }
   }
   readonly authMethods?: readonly AcpAuthMethod[]
@@ -82,7 +80,6 @@ export interface AcpToolCallFields {
   readonly locations?: readonly { readonly path: string; readonly line?: number | null }[] | null
   readonly rawInput?: unknown
   readonly rawOutput?: unknown
-  readonly _meta?: Readonly<Record<string, unknown>> | null
 }
 
 export type AcpSessionUpdate =

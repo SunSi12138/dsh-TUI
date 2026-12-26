@@ -41,12 +41,6 @@ export interface LocalCommand {
    * always wins.
    */
   origin?: 'backend'
-  /** Optional argument usage hint for backend slash commands (e.g. `<file>`). */
-  argumentHint?: string
-  /** Original backend command name when shadowed by a local command and
-   *  registered under a disambiguated alias (e.g. `name: 'acp:status'` →
-   *  `backendCommand: 'status'`). */
-  backendCommand?: string
 }
 
 export type LocalizedDescriptions = Readonly<Partial<Record<'zh' | 'en', string>>>

@@ -2,7 +2,6 @@
  *  list are supplied by the host: the UI never imports the registry (and may not
  *  import `src/backends/` at all), it only renders the data it is handed. */
 import type { BackendManifest, KernelLabel } from '../agent/backend-manifest.js'
-import { isAcpKernelEntry } from '../commands.js'
 import type { KernelBackendId } from '../kernelPrefs.js'
 
 export type KernelUnavailableReason =
@@ -28,10 +27,6 @@ export interface KernelEntry {
   readonly product?: string
   /** The backend declares an SDK this host can install (Enter opens the wizard). */
   readonly installable: boolean
-  /** User-configured custom backend (e.g. `~/.dsh-tui/acp-backends.json`). */
-  readonly custom?: boolean
-  /** ACP protocol backend (built-in preset or user-configured custom entry). */
-  readonly acp?: boolean
 }
 
 /**
@@ -46,8 +41,6 @@ export interface KernelEntrySource {
    *  registry (`RegisteredBackend.installable`), never declared by a manifest:
    *  "which executor values exist" is the host's fact, not the backend's. */
   readonly installable: boolean
-  readonly custom?: boolean
-  readonly acp?: boolean
 }
 
 /**
@@ -63,8 +56,6 @@ export function kernelEntriesOf(backends: readonly KernelEntrySource[]): readonl
     alwaysAvailable: entry.manifest.alwaysAvailable === true,
     ...(entry.manifest.product === undefined ? {} : { product: entry.manifest.product }),
     installable: entry.installable,
-    ...(entry.custom === undefined ? {} : { custom: entry.custom }),
-    ...(entry.acp === undefined ? {} : { acp: entry.acp }),
   }))
 }
 
@@ -73,8 +64,6 @@ export function kernelVersionLabel(product: string | undefined, version?: string
   if (version === undefined || version === '') return undefined
   return product === undefined ? version : product + ' v' + version
 }
-
-export type KernelReadiness = 'ready' | 'needs-login' | 'not-installed' | 'probing'
 
 export interface KernelOption {
   readonly id: KernelBackendId
@@ -86,21 +75,11 @@ export interface KernelOption {
   readonly reasonKey?: KernelUnavailableReason
   /** A selectable row's caveat (signed out, but `/login` works in-session). */
   readonly noteKey?: 'kernel-login-in-session'
-  /** Detection's install / upgrade / sign-in guidance for the focused detail line. */
+  /** An unavailable row's own guidance from detection (install / upgrade). */
   readonly hint?: string
   readonly version?: string
   /** Not installed, but the host can install it (Enter opens the wizard). */
   readonly installable?: boolean
-  /** Auth probe result from detection (`undefined` while probing or for always-available backends). */
-  readonly auth?: 'ok' | 'missing' | 'unknown'
-  /** User-configured custom backend (e.g. `~/.dsh-tui/acp-backends.json`). */
-  readonly custom?: boolean
-  /** ACP protocol backend (built-in preset or user-configured custom entry). */
-  readonly acp?: boolean
-  /** Normalized readiness state for inline status display in `KernelPicker`. */
-  readonly readiness?: KernelReadiness
-  /** i18n key summarizing protocol capability boundaries for the focused item detail line. */
-  readonly capabilityHintKey?: 'kernel-acp-capability-hint'
 }
 
 export interface KernelStatus {
@@ -152,15 +131,6 @@ export function buildKernelCatalog(input: {
           ? 'kernel-unavailable-too-old'
           : 'kernel-unavailable-not-installed'
     const version = kernelVersionLabel(entry.product, entry.alwaysAvailable ? input.dshVersion : status?.version)
-    const acp = isAcpKernelEntry(entry)
-    const readiness: KernelReadiness = !entry.alwaysAvailable && status === undefined
-      ? 'probing'
-      : !selectable
-        ? 'not-installed'
-        : status?.auth === 'missing'
-          ? 'needs-login'
-          : 'ready'
-    const carryHint = status?.hint !== undefined && status.hint !== '' && (!selectable || signInLater)
     return {
       id: entry.id,
       label: entry.label,
@@ -168,14 +138,10 @@ export function buildKernelCatalog(input: {
       current: input.current === entry.id,
       selectable,
       ...(selectable ? {} : { reasonKey }),
-      ...(carryHint ? { hint: status.hint } : {}),
+      ...(selectable || status?.hint === undefined || status.hint === '' ? {} : { hint: status.hint }),
       ...(selectable && signInLater ? { noteKey: 'kernel-login-in-session' as const } : {}),
       ...(installable ? { installable } : {}),
       ...(version === undefined ? {} : { version }),
-      ...(status?.auth === undefined ? {} : { auth: status.auth }),
-      ...(entry.custom === true ? { custom: true } : {}),
-      ...(acp ? { acp: true, capabilityHintKey: 'kernel-acp-capability-hint' as const } : {}),
-      readiness,
     }
   })
 }

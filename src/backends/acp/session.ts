@@ -9,18 +9,18 @@
  */
 import { homedir } from 'node:os'
 import type { BackendHost, OpenTarget } from '../../agent/backend.js'
+import { normalizeEnv } from '../shared/cli-discovery.js'
 import type { AgentInventory, PermissionDecision, SessionCapabilities } from '../../agent/capabilities.js'
 import type { AgentEvent, AgentEventMeta, CommandInfo, ContentBlockView, PermissionRequestView } from '../../agent/events.js'
 import type { AgentInput, AgentSession, AgentSessionStatus, CancelCause, CancelReceipt, SubmitPlacement } from '../../agent/session.js'
-import { cleanAgentDiagnostic, createStderrRingBuffer } from '../shared/diagnostics.js'
-import { ACP_PROTOCOL_VERSION, type AcpAuthMethod, type AcpContentBlock, type AcpInitializeResult, type AcpPermissionOutcome, type AcpPermissionRequest, type AcpPromptResult, type AcpSessionState, type AcpSessionUpdate } from './protocol.js'
-import { supportsAcpFork, supportsAcpResume, type AcpDiscovery } from './catalog.js'
-import { AcpConnection, AcpRpcError, acpWireIdKey, resolveAcpEnv, type AcpLaunch, type AcpRequestId } from './rpc.js'
+import { ACP_PROTOCOL_VERSION, type AcpContentBlock, type AcpInitializeResult, type AcpPermissionOutcome, type AcpPermissionRequest, type AcpPromptResult, type AcpSessionState, type AcpSessionUpdate } from './protocol.js'
+import { supportsAcpResume, type AcpDiscovery } from './catalog.js'
+import { AcpConnection, AcpRpcError, type AcpLaunch } from './rpc.js'
 import { AcpTranslator } from './translate.js'
-import { AcpConfig, acpBypassMode, isAcpBypassExcluded, type AcpPickedSettings } from './config.js'
-import { createAcpAuth, isAcpAuthRequired, isTerminalAuthMethod, presetTerminalAuthFallback, resolveTerminalAuthCommand } from './auth.js'
-import { agyAuthLaunch, agyAuthStderr, authenticateAgy, clearAgyAuthSelection, logoutAgy, requireAgyAuthMethod, selectedAgyAuth, supportsAgyLogout } from './agy-auth.js'
-import { pickedAgySettings, rememberAgySettings } from './agy.js'
+import { AcpConfig, type AcpPickedSettings } from './config.js'
+import { createAcpAuth, isAcpAuthRequired } from './auth.js'
+import { agyAuthLaunch, agyAuthStderr, authenticateAgy, logoutAgy, requireAgyAuthMethod, selectedAgyAuth, supportsAgyLogout } from './agy-auth.js'
+import { agyBypassMode, pickedAgySettings, rememberAgySettings } from './agy.js'
 import { acpText } from './text.js'
 import { createAcpEventEmitter } from './events.js'
 
@@ -47,29 +47,27 @@ function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error)
 
-export interface AcpSessionOptions {
-  /** Dynamic launch resolver so `spec.env` and `spec.args` getters stay live across auth reconnects. */
-  readonly resolveLaunch?: () => AcpLaunch
-  /** Invoked for sanitized stderr lines observed while `status === 'starting'`. */
-  readonly onStartupStderr?: (line: string) => void
+/**
+ * Snapshot `process.env` overlaid with `overlay` while preserving explicit
+ * `undefined` unsets so `AcpConnection`'s subsequent `normalizeEnv(process.env, launch.env)`
+ * does not re-inherit unset parent variables.
+ */
+function snapshotLaunchEnv(overlay?: Readonly<Record<string, string | undefined>>): Record<string, string | undefined> {
+  const merged: Record<string, string | undefined> = normalizeEnv(process.env, overlay)
+  if (overlay !== undefined) {
+    for (const [key, value] of Object.entries(overlay)) {
+      if (value === undefined) merged[key] = undefined
+    }
+  }
+  return merged
 }
 
-export async function openAcpSession(
-  backendId: string,
-  launch: AcpLaunch,
-  target: OpenTarget,
-  host: BackendHost,
-  agentKey: string,
-  discovery: AcpDiscovery,
-  options: AcpSessionOptions = {},
-): Promise<AgentSession> {
+export async function openAcpSession(backendId: string, launch: AcpLaunch, target: OpenTarget, host: BackendHost, agentKey: string, discovery: AcpDiscovery): Promise<AgentSession> {
   const cwd = target.kind === 'create' ? target.cwd : target.cwd ?? host.cwd
   const paths = { cwd, home: homedir() }
   const listeners = new Set<(batch: readonly AgentEvent[], meta: AgentEventMeta) => void>()
   const history: AgentEvent[] = []
-  const permissions = new Map<string, { readonly view: PermissionRequestView; readonly wireKey: string; readonly settle: (outcome: AcpPermissionOutcome) => void }>()
-  const wireIdToPermissionId = new Map<string, string>()
-  const stderrRing = createStderrRingBuffer(40, 16_384)
+  const permissions = new Map<string, { readonly view: PermissionRequestView; readonly settle: (outcome: AcpPermissionOutcome) => void }>()
   let status: AgentSessionStatus = 'starting'
   /** The submission whose prompt is being prepared and not yet sent. */
   let preparing: AbortController | undefined
@@ -87,11 +85,9 @@ export async function openAcpSession(
   let permissionSeq = 0
   let authentication: ReturnType<typeof createAcpAuth>
   const agy = agentKey === 'agy'
-  const resolveLaunchNow = (): AcpLaunch => options.resolveLaunch ? options.resolveLaunch() : launch
   const savedMethod = agy ? selectedAgyAuth(host, launch) : undefined
   const selectedLaunch = agy ? agyAuthLaunch(launch, host, savedMethod) : launch
-  const initialEnv = resolveAcpEnv(agentKey, selectedLaunch.env)
-  const initialLaunch: AcpLaunch = { ...selectedLaunch, resolvedEnv: initialEnv }
+  const initialLaunch = { ...selectedLaunch, env: snapshotLaunchEnv(selectedLaunch.env) }
   const candidates = new Set<AcpConnection>()
 
   const publish = createAcpEventEmitter(listeners)
@@ -115,14 +111,12 @@ export async function openAcpSession(
       if (connection !== agent) throw new Error('The agent connection was replaced')
       receive?.(result)
     })
-  }, emit, {
-    bypass: acpBypassMode(host.locale()),
-    ...(agy ? {
-      picked: settings => {
-        try { rememberAgySettings(host, sessionId, settings) } catch (error) { host.warn(`${backendId}: the picked session settings were not saved (${errorText(error)})`) }
-      },
-    } : {}),
-  })
+  }, emit, agy ? {
+    bypass: agyBypassMode(host),
+    picked: settings => {
+      try { rememberAgySettings(host, sessionId, settings) } catch (error) { host.warn(`${backendId}: the picked session settings were not saved (${errorText(error)})`) }
+    },
+  } : {})
   /** Put the conversation's explicit choices back on the new agy process. */
   const restoreSettings = async (picked?: AcpPickedSettings): Promise<void> => {
     try {
@@ -132,22 +126,6 @@ export async function openAcpSession(
     }
   }
   const notification = (method: string, params: unknown): void => {
-    if (method === '$/cancel_request') {
-      const payload = (params ?? {}) as { requestId?: unknown; id?: unknown }
-      const rawId = payload.requestId ?? payload.id
-      if (typeof rawId !== 'number' && typeof rawId !== 'string') return
-      const wireKey = acpWireIdKey(rawId)
-      const permissionId = wireIdToPermissionId.get(wireKey)
-      if (permissionId === undefined) return
-      wireIdToPermissionId.delete(wireKey)
-      const pending = permissions.get(permissionId)
-      if (pending === undefined) return
-      permissions.delete(permissionId)
-      pending.settle({ outcome: 'cancelled' })
-      emit([{ type: 'permission.settled', requestId: permissionId, outcome: 'cancelled' }])
-      if (permissions.size === 0 && status === 'requires-action') setStatus('running')
-      return
-    }
     if (method !== 'session/update') return
     const { sessionId: target, update } = (params ?? {}) as { sessionId?: unknown; update?: AcpSessionUpdate | null }
     if (target !== sessionId && sessionId !== '') return
@@ -155,51 +133,37 @@ export async function openAcpSession(
     emit([...translator.update(update), ...config.update(update)], update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk' ? 'frame' : 'sync')
   }
 
-  const request = (method: string, params: unknown, id: AcpRequestId): Promise<unknown> => {
+  const request = (method: string, params: unknown): Promise<unknown> => {
     if (method !== 'session/request_permission') return Promise.reject(new AcpRpcError(-32601, `${method} is not supported by this client`))
     const asked = params as AcpPermissionRequest
     // No approval UI exists while restoring history or after the end, and an
     // approval only belongs here for the session this connection opened.
     if (status === 'starting' || status === 'disposed' || asked?.sessionId !== sessionId) return Promise.resolve({ outcome: { outcome: 'cancelled' } })
     // Bypass mode: allowed here, once (a standing rule would outlast the mode).
-    // Never auto-approve plan reviews or user questions.
-    const openCall = translator.toolCallOf(asked.toolCall.toolCallId)
-    const allow = config.bypassed && !isAcpBypassExcluded(asked.toolCall, openCall)
-      ? asked.options.find(option => option.kind === 'allow_once')
-      : undefined
+    const allow = config.bypassed ? asked.options.find(option => option.kind === 'allow_once') : undefined
     if (allow !== undefined) return Promise.resolve({ outcome: { outcome: 'selected', optionId: allow.optionId } })
-    const wireKey = acpWireIdKey(id)
     const requestId = `${asked.toolCall.toolCallId}:${++permissionSeq}`
     return new Promise<{ outcome: AcpPermissionOutcome }>(resolve => {
       const event = translator.permission(requestId, asked)
       if (event.type !== 'permission.request') return
-      permissions.set(requestId, { view: event.request, wireKey, settle: outcome => resolve({ outcome }) })
-      wireIdToPermissionId.set(wireKey, requestId)
+      permissions.set(requestId, { view: event.request, settle: outcome => resolve({ outcome }) })
       emit([event])
       // A subscriber may answer synchronously while the request is emitted.
       if (permissions.size > 0) setStatus('requires-action')
     })
   }
   const stderr = (line: string): void => host.stderr ? host.stderr(line) : host.debug(`${backendId}: ${line}`)
-  const handleStderr = (next: AcpLaunch, line: string): void => {
-    const safe = agy ? agyAuthStderr(next, line) : cleanAgentDiagnostic(line)
-    if (safe === '') return
-    stderrRing.push(safe)
-    if (status === 'starting') options.onStartupStderr?.(safe)
-    stderr(safe)
-  }
 
   let connection: AcpConnection
   const startConnection = (next: AcpLaunch): AcpConnection => {
     const agent = new AcpConnection(next, {
       notification: (method, params) => { if (connection === agent) notification(method, params) },
-      request: (method, params, id) => connection === agent ? request(method, params, id)
+      request: (method, params) => connection === agent ? request(method, params)
         : method === 'session/request_permission' ? Promise.resolve({ outcome: { outcome: 'cancelled' } })
         : Promise.reject(new AcpRpcError(-32601, `${method} is not supported by this client`)),
-      stderr: line => handleStderr(next, line),
+      stderr: line => stderr(agy ? agyAuthStderr(next, line) : line),
       exit(info) {
         discovery.connections?.delete(agent)
-        void agent.close().catch(() => undefined)
         if (connection !== agent) return
         clearCancel()
         authentication?.dispose()
@@ -224,7 +188,6 @@ export async function openAcpSession(
     // Retire ownership before emitting: a synchronous listener may answer a
     // stale question, but must not settle it twice or restore running status.
     permissions.clear()
-    wireIdToPermissionId.clear()
     return pending.map<AgentEvent>(([requestId, pending]) => {
       pending.settle({ outcome: 'cancelled' })
       return { type: 'permission.settled', requestId, outcome: 'cancelled' }
@@ -235,11 +198,7 @@ export async function openAcpSession(
   const initialize = (agent: AcpConnection): Promise<AcpInitializeResult> =>
     withTimeout(agent.request<AcpInitializeResult>('initialize', {
       protocolVersion: ACP_PROTOCOL_VERSION,
-      clientCapabilities: {
-        fs: { readTextFile: false, writeTextFile: false },
-        terminal: false,
-        ...(host.runTerminalCommand !== undefined ? { auth: { terminal: true } } : {}),
-      },
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: 'dsh-agent-backends', version: host.appVersion ?? '0' },
     }, result => {
       // The agent answers with the version it chose; a different one cannot be spoken here.
@@ -272,7 +231,7 @@ export async function openAcpSession(
       const loaded = (state: AcpSessionState): void => emit([...translator.replayEnd(), ...config.seed(state)])
       if (supportsAcpResume(init)) {
         if (init.agentCapabilities?.loadSession === true) {
-          const replay = new AcpConnection(initialLaunch, { notification, request, stderr: line => handleStderr(initialLaunch, line), exit() {} })
+          const replay = new AcpConnection(initialLaunch, { notification, request, stderr: line => stderr(agy ? agyAuthStderr(initialLaunch, line) : line), exit() {} })
           try {
             await initialize(replay)
             if (agy && savedMethod === 'gemini-api-key') await withTimeout(replay.request('authenticate', { methodId: savedMethod }), SETUP_TIMEOUT_MS, 'authenticate')
@@ -306,152 +265,57 @@ export async function openAcpSession(
   const head: AgentEvent[] = [{ type: 'session.ready', sessionId, cwd, model: config.model ?? '', ...(init.agentInfo?.version ? { backendVersion: init.agentInfo.version } : {}) }]
   history.unshift(...head)
   status = 'idle'
-  const runTerminalAuth = async (method: AcpAuthMethod): Promise<void> => {
-    if (host.runTerminalCommand === undefined) throw new Error(acpText(host.locale(), 'auth-unavailable'))
-    const liveLaunch = resolveLaunchNow()
-    const defaults = { command: liveLaunch.command, cwd, ...(liveLaunch.env !== undefined ? { env: liveLaunch.env } : {}) }
-    const fallback = presetTerminalAuthFallback(agentKey, defaults, host.locale())
-    const terminalRequest = fallback?.method.id === method.id
-      ? fallback.request
-      : resolveTerminalAuthCommand(method, defaults)
-    if (terminalRequest === undefined) throw new Error(acpText(host.locale(), 'auth-unavailable'))
-    const outcome = await host.runTerminalCommand(terminalRequest)
-    if (disposed()) return
-    if (outcome.code !== 0) {
-      const detail = outcome.signal ? `signal ${outcome.signal}` : `exit code ${String(outcome.code ?? 'unknown')}`
-      throw new Error(acpText(host.locale(), 'auth-terminal-failed', { detail }))
-    }
-    if (agy) clearAgyAuthSelection(host)
-    // Reconnect a fresh process to pick up the new credentials, preserving the session where supported.
-    const nextBase = resolveLaunchNow()
-    const nextMethod = agy ? selectedAgyAuth(host, nextBase) : undefined
-    const nextSelected = agy ? agyAuthLaunch(nextBase, host, nextMethod) : nextBase
-    const nextEnv = resolveAcpEnv(agentKey, nextSelected.env)
-    const candidate = startConnection({ ...nextSelected, resolvedEnv: nextEnv })
-    candidates.add(candidate)
-    let previous: AcpConnection | undefined
-    try {
-      const candidateInit = await initialize(candidate)
-      if (disposed()) throw new Error(acpText(host.locale(), 'auth-closed'))
-      if (agy && nextMethod === 'gemini-api-key') {
-        requireAgyAuthMethod(candidateInit, nextMethod)
-        await withTimeout(candidate.request('authenticate', { methodId: nextMethod }), SETUP_TIMEOUT_MS, 'authenticate')
-      }
-      const adopt = (state: AcpSessionState, nextSessionId: string): void => {
-        if (disposed()) throw new Error(acpText(host.locale(), 'auth-closed'))
-        previous = connection
-        candidates.add(previous)
-        discovery.connections?.delete(previous)
-        clearCancel()
-        connection = candidate
-        init = candidateInit
-        sessionId = nextSessionId
-        discovery.init = init
-        discovery.connections ??= new Map()
-        discovery.connections.set(connection, { init, host, env: nextEnv })
-        const settled = [...settleAll(), ...translator.connectionReplaced()]
-        status = 'idle'
-        emit([...settled, ...config.seed(state), { type: 'session.status', status: 'idle' }])
-      }
-      let restored = false
-      if (supportsAcpResume(candidateInit)) {
-        try {
-          await withTimeout(candidate.request<AcpSessionState>('session/resume', { sessionId, cwd, mcpServers }, state => {
-            if (state.sessionId !== undefined && state.sessionId !== sessionId) throw new Error('The agent returned a different session')
-            adopt(state, sessionId)
-          }), SETUP_TIMEOUT_MS, 'session/resume')
-          restored = true
-        } catch (error) {
-          if (candidateInit.agentCapabilities?.loadSession !== true) throw error
-        }
-      }
-      if (!restored && candidateInit.agentCapabilities?.loadSession === true) {
-        await withTimeout(candidate.request<AcpSessionState>('session/load', { sessionId, cwd, mcpServers }, state => {
-          if (state.sessionId !== undefined && state.sessionId !== sessionId) throw new Error('The agent returned a different session')
-          adopt(state, sessionId)
-        }), SETUP_TIMEOUT_MS, 'session/load')
-        restored = true
-      }
-      if (!restored) {
-        await withTimeout(candidate.request<AcpSessionState>('session/new', { cwd, mcpServers }, state => {
-          const nextId = typeof state.sessionId === 'string' && state.sessionId !== '' ? state.sessionId : sessionId
-          adopt(state, nextId)
-        }), SETUP_TIMEOUT_MS, 'session/new')
-        emit([{ type: 'notice', level: 'notice', text: acpText(host.locale(), 'auth-terminal-new-session') }])
-      }
-      if (agy) await restoreSettings()
-    } finally {
-      if (connection !== candidate) await candidate.close()
-      candidates.delete(candidate)
-      if (previous !== undefined) {
-        try { await previous.close(); candidates.delete(previous) }
-        catch { host.warn(acpText(host.locale(), 'agy-close-failed')) }
-      }
-    }
-  }
-
-  const terminalFallback = host.runTerminalCommand !== undefined
-    ? presetTerminalAuthFallback(agentKey, { command: launch.command, cwd, ...(launch.env !== undefined ? { env: launch.env } : {}) }, host.locale())
-    : undefined
-
   authentication = createAcpAuth(init.authMethods, {
     locale: () => host.locale(), idle: () => status === 'idle',
-    terminalAuth: host.runTerminalCommand !== undefined,
-    ...(terminalFallback === undefined ? {} : { fallbackMethod: terminalFallback.method }),
-    authenticate: (methodId, ask, method) => {
-      if (host.runTerminalCommand !== undefined && isTerminalAuthMethod(method)) {
-        return runTerminalAuth(method)
-      }
-      return agy
-        ? authenticateAgy(methodId, resolveLaunchNow(), host, ask, async (next, id, signal, confirmed) => {
-          const env = resolveAcpEnv(agentKey, next.env)
-          const candidate = startConnection({ ...next, resolvedEnv: env })
-          candidates.add(candidate)
-          const abort = (): void => { void candidate.close().catch(() => host.warn(acpText(host.locale(), 'agy-auth-failed'))) }
-          signal.addEventListener('abort', abort, { once: true })
-          let previous: AcpConnection | undefined
-          try {
-            const candidateInit = await initialize(candidate)
-            signal.throwIfAborted()
-            await candidate.request('authenticate', { methodId: id })
-            signal.throwIfAborted()
+    authenticate: (methodId, ask) => agy
+      ? authenticateAgy(methodId, launch, host, ask, async (next, id, signal, confirmed) => {
+        const env = snapshotLaunchEnv(next.env)
+        const candidate = startConnection({ ...next, env })
+        candidates.add(candidate)
+        const abort = (): void => { void candidate.close().catch(() => host.warn(acpText(host.locale(), 'agy-auth-failed'))) }
+        signal.addEventListener('abort', abort, { once: true })
+        let previous: AcpConnection | undefined
+        try {
+          const candidateInit = await initialize(candidate)
+          signal.throwIfAborted()
+          await candidate.request('authenticate', { methodId: id })
+          signal.throwIfAborted()
+          if (disposed()) throw new Error('The session is closed')
+          const resume = supportsAcpResume(candidateInit) ? 'session/resume'
+            : candidateInit.agentCapabilities?.loadSession === true ? 'session/load' : undefined
+          if (resume === undefined) throw new Error('The agent cannot restore the existing session')
+          await withTimeout(candidate.request<AcpSessionState>(resume, { sessionId, cwd, mcpServers }, state => {
             if (disposed()) throw new Error('The session is closed')
-            const resume = supportsAcpResume(candidateInit) ? 'session/resume'
-              : candidateInit.agentCapabilities?.loadSession === true ? 'session/load' : undefined
-            if (resume === undefined) throw new Error('The agent cannot restore the existing session')
-            await withTimeout(candidate.request<AcpSessionState>(resume, { sessionId, cwd, mcpServers }, state => {
-              if (disposed()) throw new Error('The session is closed')
-              if (state.sessionId !== undefined && state.sessionId !== sessionId) throw new Error('The agent returned a different session')
-              // Adopt exactly where the restore reply arrives. Any replay before
-              // it is ignored; subsequent live updates belong to this process.
-              const releaseQuestion = confirmed()
-              previous = connection
-              candidates.add(previous)
-              discovery.connections?.delete(previous)
-              clearCancel()
-              connection = candidate
-              init = candidateInit
-              discovery.init = init
-              discovery.connections ??= new Map()
-              discovery.connections.set(connection, { init, host, env })
-              const settled = [...settleAll(), ...translator.connectionReplaced()]
-              status = 'idle'
-              emit([...settled, ...config.seed(state), { type: 'session.status', status: 'idle' }])
-              releaseQuestion()
-            }), SETUP_TIMEOUT_MS, resume)
-            await restoreSettings()
-          } finally {
-            signal.removeEventListener('abort', abort)
-            if (connection !== candidate) await candidate.close()
-            candidates.delete(candidate)
-            if (previous !== undefined) {
-              try { await previous.close(); candidates.delete(previous) }
-              catch { host.warn(acpText(host.locale(), 'agy-close-failed')) }
-            }
+            if (state.sessionId !== undefined && state.sessionId !== sessionId) throw new Error('The agent returned a different session')
+            // Adopt exactly where the restore reply arrives. Any replay before
+            // it is ignored; subsequent live updates belong to this process.
+            const releaseQuestion = confirmed()
+            previous = connection
+            candidates.add(previous)
+            discovery.connections?.delete(previous)
+            clearCancel()
+            connection = candidate
+            init = candidateInit
+            discovery.init = init
+            discovery.connections ??= new Map()
+            discovery.connections.set(connection, { init, host, env })
+            const settled = [...settleAll(), ...translator.connectionReplaced()]
+            status = 'idle'
+            emit([...settled, ...config.seed(state), { type: 'session.status', status: 'idle' }])
+            releaseQuestion()
+          }), SETUP_TIMEOUT_MS, resume)
+          await restoreSettings()
+        } finally {
+          signal.removeEventListener('abort', abort)
+          if (connection !== candidate) await candidate.close()
+          candidates.delete(candidate)
+          if (previous !== undefined) {
+            try { await previous.close(); candidates.delete(previous) }
+            catch { host.warn(acpText(host.locale(), 'agy-close-failed')) }
           }
-        })
-        : connection.request('authenticate', { methodId })
-    },
+        }
+      })
+      : connection.request('authenticate', { methodId }),
     ...(agy ? { interactive: true, ...(supportsAgyLogout(init) ? { logout: () => logoutAgy(connection, init, host) } : {}) } : {}),
     emit,
   })
@@ -489,7 +353,6 @@ export async function openAcpSession(
         const pending = permissions.get(requestId)
         if (pending === undefined) return
         permissions.delete(requestId)
-        wireIdToPermissionId.delete(pending.wireKey)
         const wanted = decision.kind === 'reject' ? 'reject' : decision.kind
         const option = decision.kind === 'allow-always' && decision.optionId !== undefined
           ? pending.view.options.find(o => o.id === decision.optionId)
@@ -502,37 +365,6 @@ export async function openAcpSession(
     },
     commands: { list: () => Promise.resolve(commands) },
     ...(images ? { images: { limits: IMAGE_LIMITS } } : {}),
-    diagnostics: {
-      lines: (): readonly string[] => {
-        const unknown = acpText(host.locale(), 'doctor-unknown')
-        const mode = config.modes?.current() || unknown
-        const recent = stderrRing.lines()
-        return [
-          acpText(host.locale(), 'doctor-agent', { command: cleanAgentDiagnostic(launch.command), version: init.agentInfo?.version ?? unknown }),
-          acpText(host.locale(), 'doctor-status', { status, mode }),
-          ...(recent.length === 0 ? [] : [acpText(host.locale(), 'doctor-stderr-header', { count: recent.length }), ...recent.map(line => `  ${line}`)]),
-        ]
-      },
-    },
-    get fork(): SessionCapabilities['fork'] {
-      if (!supportsAcpFork(init)) return undefined
-      return {
-        async fork(anchor?: string, title?: string) {
-          if (disposed()) throw new Error(acpText(host.locale(), 'auth-closed'))
-          const params: Record<string, unknown> = {
-            sessionId,
-            cwd,
-            mcpServers,
-            ...(anchor !== undefined && anchor !== '' ? { cursorId: anchor } : {}),
-            ...(title !== undefined && title !== '' ? { title } : {}),
-          }
-          const result = await withTimeout(connection.request<AcpSessionState>('session/fork', params), SETUP_TIMEOUT_MS, 'session/fork')
-          const forkedId = typeof result?.sessionId === 'string' ? result.sessionId.trim() : ''
-          if (forkedId === '') throw new Error(`${backendId}: session/fork returned no session id`)
-          return { backendId, sessionId: forkedId }
-        },
-      }
-    },
     get models() { return config.models },
     get modes() { return config.modes },
     get effort() { return config.effort },
@@ -540,13 +372,12 @@ export async function openAcpSession(
 
   if (connection.alive) {
     discovery.connections ??= new Map()
-    discovery.connections.set(connection, { init, host, env: initialEnv })
+    discovery.connections.set(connection, { init, host, env: initialLaunch.env })
   }
   return {
-    get ref() { return { backendId, sessionId } },
+    ref: { backendId, sessionId },
     cwd,
     get status() { return status },
-    inputConcurrency: 'serial' as const,
     capabilities,
     history() {
       seeded = true
@@ -572,10 +403,7 @@ export async function openAcpSession(
         if (disposed()) return { accepted: false, reason: 'disposed', dropped: true }
         if (preparing !== preparation) return { accepted: false, reason: 'cancelled', dropped: true }
         preparing = undefined
-        if (status === 'running') {
-          status = 'idle'
-          emit([{ type: 'session.status', status: 'idle' }])
-        }
+        if (status === 'running') status = 'idle'
         return { accepted: false, reason: errorText(error), dropped: true }
       }
       // The session may have ended, or the input been withdrawn, while the images were read.
@@ -583,11 +411,7 @@ export async function openAcpSession(
       if (preparing !== preparation) return { accepted: false, reason: 'cancelled', dropped: true }
       preparing = undefined
       const blocks: readonly ContentBlockView[] = input.blocks ?? [{ type: 'text', text: input.text }]
-      const started: AgentEvent[] = [
-        { type: 'pending.changed', items: [], claimed: [input.clientMessageId] },
-        ...translator.userPrompt(input.clientMessageId, input.text, blocks, input.images),
-        { type: 'session.status', status: 'running' },
-      ]
+      const started: AgentEvent[] = [...translator.userPrompt(input.clientMessageId, input.text, blocks, input.images), { type: 'session.status', status: 'running' }]
       // The session is idle again by the time a listener sees `turn.end`.
       let finished = false
       const finish = (events: readonly AgentEvent[]): void => {

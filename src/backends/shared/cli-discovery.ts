@@ -88,18 +88,15 @@ const RUNTIME_DECOYS = new Set([
 ])
 
 const SPAWNABLE_WIN_EXTS = ['.exe', '.cmd', '.bat', '.com', '.ps1'] as const
-const DEFAULT_WIN_EXTS = ['.exe', '.cmd', '.bat', '.com', '.ps1'] as const
+const DEFAULT_WIN_EXTS = ['.exe', '.cmd', '.bat', '.ps1'] as const
 const SHIM_READ_LIMIT = 64 * 1024
 const DIR_CACHE_TTL_MS = 2_000
-const DIR_SETTLE_MS = 100
 const GUI_CACHE_TTL_MS = 2_000
 const DEFAULT_PROBE_TIMEOUT_MS = 10_000
 const DEFAULT_PROBE_MAX_BUFFER = 256 * 1024
 
 interface DirCacheEntry {
   readonly expiresAt: number
-  /** Directory mtime when read, or null when missing/unreadable. */
-  readonly mtimeMs: number | null
   /** Lowercased name -> actual entry name on win32; exact name -> name on POSIX; null when missing/unreadable. */
   readonly entries: ReadonlyMap<string, string> | null
 }
@@ -1109,39 +1106,20 @@ export function inferExecutableSource(
 function readDirCached(dir: string, platform: NodeJS.Platform): ReadonlyMap<string, string> | null {
   const key = `${platform}:${normKey(dir, platform)}`
   const now = Date.now()
-  let currentMtimeMs: number | null = null
-  try {
-    currentMtimeMs = statSync(dir).mtimeMs
-  } catch {
-    currentMtimeMs = null
-  }
   const cached = dirCache.get(key)
-  if (cached !== undefined && now < cached.expiresAt) {
-    if (currentMtimeMs === null && cached.mtimeMs === null) return cached.entries
-    if (
-      currentMtimeMs !== null
-      && cached.mtimeMs === currentMtimeMs
-      && now - currentMtimeMs >= DIR_SETTLE_MS
-    ) {
-      return cached.entries
-    }
-  }
+  if (cached !== undefined && now < cached.expiresAt) return cached.entries
 
   let entries: Map<string, string> | null
-  if (currentMtimeMs === null) {
-    entries = null
-  } else {
-    try {
-      const names = readdirSync(dir)
-      entries = new Map<string, string>()
-      for (const name of names) {
-        entries.set(platform === 'win32' ? name.toLowerCase() : name, name)
-      }
-    } catch {
-      entries = null
+  try {
+    const names = readdirSync(dir)
+    entries = new Map<string, string>()
+    for (const name of names) {
+      entries.set(platform === 'win32' ? name.toLowerCase() : name, name)
     }
+  } catch {
+    entries = null
   }
-  dirCache.set(key, { expiresAt: now + DIR_CACHE_TTL_MS, mtimeMs: currentMtimeMs, entries })
+  dirCache.set(key, { expiresAt: now + DIR_CACHE_TTL_MS, entries })
   return entries
 }
 
@@ -1297,7 +1275,7 @@ export function discoverExecutables(command: string, options: LocateExecutableOp
     return found === undefined ? [] : [found]
   }
 
-  // 2. Configured environment variable (e.g. a backend-specific *_EXECUTABLE override).
+  // 2. Configured environment variable (e.g. CLAUDE_CODE_EXECUTABLE, CODEX_EXECUTABLE).
   if (options.envVar !== undefined && options.envVar !== '') {
     const configured = getEnvValue(env, options.envVar, platform)
     if (configured !== undefined && configured.trim() !== '') {
