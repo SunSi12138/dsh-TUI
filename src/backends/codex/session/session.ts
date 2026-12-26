@@ -5,7 +5,7 @@
  * `turn/*` requests and server-request answers.
  *
  * - Open: create = `thread/start` (cwd, the start mode, a remembered model);
- *   resume = `thread/resume` with the newest page of turns in full, replayed
+ *   resume = `thread/resume` with the newest page of turns, replayed
  *   into the session's `history()` before anything live (the live
  *   translator continues the replay's numbering). Traffic that arrives
  *   while the resume is in flight waits for the replay.
@@ -51,7 +51,7 @@ import { createCodexActivity } from './activity.js'
 import { createCodexGoals } from './goals.js'
 import { createCodexTasks } from './tasks.js'
 import { createCodexSubagents } from './subagents.js'
-import { INITIAL_TURNS_PAGE, createCodexTranscriptHistory } from './history.js'
+import { historyPageFor, createCodexTranscriptHistory } from './history.js'
 import { CODEX_IMAGE_LIMITS } from './images.js'
 import { createInputQueue } from './input.js'
 import type { CodexSessionDeps, OpenedThread } from './state.js'
@@ -121,6 +121,9 @@ export async function openCodexSession(deps: CodexSessionDeps): Promise<AgentSes
     diagnostic: entry => { held.push(() => sink?.diagnostic?.(entry)) },
   }
 
+  const summaryNotice = () => ({ type: 'notice', level: 'info', key: 'codex-history-summary', text: codexText('codex-history-summary') } as const)
+  let rolloutPath = deps.rolloutPath
+  let historyPage = historyPageFor(rolloutPath)
   let response: Rec
   let detach: (() => void) | undefined
   try {
@@ -129,7 +132,7 @@ export async function openCodexSession(deps: CodexSessionDeps): Promise<AgentSes
       response = rec(await hub.call(CLIENT.threadResume, {
         threadId: deps.target.sessionId,
         excludeTurns: true,
-        initialTurnsPage: INITIAL_TURNS_PAGE,
+        initialTurnsPage: historyPage,
         ...startOverrides,
         ...(deps.target.cwd === undefined ? {} : { cwd: deps.target.cwd }),
       })) ?? {}
@@ -151,6 +154,7 @@ export async function openCodexSession(deps: CodexSessionDeps): Promise<AgentSes
     throw new Error(codexText('codex-open-failed', { err: 'no thread id' }))
   }
   let threadId = opened.threadId
+  rolloutPath = str(rec(response.thread)?.path) ?? rolloutPath
 
   const ctx = createItemContext({ cwd: opened.cwd, debug, model: opened.model, ...(deps.now === undefined ? {} : { now: deps.now }) })
   const settings: SettingsSnapshot = { model: opened.model, effort: opened.effort, modeId: opened.modeId, permissionMode: opened.permissionMode, approvalPolicy: opened.approvalPolicy, sandboxPolicy: opened.sandboxPolicy, collaborationMode: opened.collaborationMode }
@@ -163,7 +167,7 @@ export async function openCodexSession(deps: CodexSessionDeps): Promise<AgentSes
   }, undefined, deps.host.sandboxAvailable, deps.host.mcpServers)
   // The replay fixes the numbering before any live event (resume only).
   const historyResponse = deps.target.kind === 'resume' ? response : { initialTurnsPage: { data: [], nextCursor: null } }
-  let history = createCodexTranscriptHistory({ hub, get threadId() { return threadId }, cwd: opened.cwd, response: historyResponse, ctx, notice: event => emit([event]) })
+  let history = createCodexTranscriptHistory({ hub, get page() { return historyPage }, get threadId() { return threadId }, cwd: opened.cwd, response: historyResponse, ctx, notice: event => emit([event]) })
   let replayHistory: readonly AgentEvent[] | undefined = history.takeInitial()
   let live = createLiveTranslator(ctx, settings, deps.host.sandboxAvailable)
 
@@ -274,7 +278,7 @@ export async function openCodexSession(deps: CodexSessionDeps): Promise<AgentSes
   const asyncQuestions = createAsyncQuestions({ input, emit: events => emit(events, 'sync', true) })
 
   const activity = createCodexActivity({ clock, now: ctx.now, emit })
-  const subagents = createCodexSubagents({ hub, cwd: opened.cwd, threadId: () => threadId, nextSeq: ctx.nextSeq, now: ctx.now, emit: (events, wake) => deliver(events, wake ?? 'sync'), debug })
+  const subagents = createCodexSubagents({ hub, get rootPage() { return historyPage }, cwd: opened.cwd, threadId: () => threadId, nextSeq: ctx.nextSeq, now: ctx.now, emit: (events, wake) => deliver(events, wake ?? 'sync'), debug })
   subagents.seed(replayHistory ?? [])
   const goals = createCodexGoals({ hub, threadId: () => threadId, emit, debug })
   const tasks = createCodexTasks({ hub, threadId: () => threadId, emit, now: ctx.now, clock, debug })
@@ -374,6 +378,8 @@ export async function openCodexSession(deps: CodexSessionDeps): Promise<AgentSes
     childRoutes.clear()
     detach?.()
     threadId = next.threadId
+    rolloutPath = str(rec(response.thread)?.path)
+    historyPage = historyPageFor(rolloutPath)
     ref = { backendId: CODEX_BACKEND_ID, sessionId: threadId }
     activity.reset()
     goals.reset()
@@ -544,7 +550,8 @@ export async function openCodexSession(deps: CodexSessionDeps): Promise<AgentSes
         debug(`codex: auth re-injection after restart failed (${errorText(error)})`)
       })
       const knownTurns = new Set(seenTurns.keys())
-      void hub.call(CLIENT.threadResume, { threadId, excludeTurns: true, initialTurnsPage: INITIAL_TURNS_PAGE, ...resumeOverrides() }).then(async answer => {
+      const reconnectPage = historyPageFor(rolloutPath)
+      void hub.call(CLIENT.threadResume, { threadId, excludeTurns: true, initialTurnsPage: reconnectPage, ...resumeOverrides() }).then(async answer => {
         const current = (): boolean => !disposing && threadId === reconnectingId && hub.generation === reconnectGeneration
         if (!current()) return
         const response = rec(answer) ?? {}
@@ -570,7 +577,7 @@ export async function openCodexSession(deps: CodexSessionDeps): Promise<AgentSes
             return
           }
           cursors.add(cursor)
-          const page = rec(await hub.call(CLIENT.threadTurnsList, { threadId: reconnectingId, cursor, limit: 20, sortDirection: 'desc', itemsView: 'full' }))
+          const page = rec(await hub.call(CLIENT.threadTurnsList, { threadId: reconnectingId, cursor, ...reconnectPage }))
           if (!current()) return
           turns.push(...arr(page?.data))
           cursor = str(page?.nextCursor)
@@ -603,6 +610,8 @@ export async function openCodexSession(deps: CodexSessionDeps): Promise<AgentSes
           if (running) active = id
           else sink!.notification(NOTIFY.turnCompleted, { threadId, turn })
         }
+        if (reconnectPage.itemsView === 'summary' && historyPage.itemsView !== 'summary') emit([summaryNotice()])
+        historyPage = reconnectPage
         history.reset({ ...response, initialTurnsPage: { data: turns, nextCursor: cursor } })
         connected = true
         if (active !== undefined) input.onTurnStarted(active)
@@ -677,6 +686,7 @@ export async function openCodexSession(deps: CodexSessionDeps): Promise<AgentSes
     ...(version === undefined ? {} : { backendVersion: version }),
   }])
   for (const notice of deps.startNotices ?? []) emit([{ type: 'notice', level: 'warning', text: notice }])
+  if (historyPage.itemsView === 'summary') emit([summaryNotice()])
   if (drift !== undefined) emit([{ type: 'notice', level: 'warning', key: 'codex-drift', text: codexText('codex-version-drift', { version: drift, validated: VALIDATED_CODEX_VERSIONS.join(', ') }) }])
   emit([{ type: 'mode.changed', modeId: opened.modeId }], 'none')
   const rememberedColor = deps.prefs.read().colors?.[threadId]

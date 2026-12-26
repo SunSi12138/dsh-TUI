@@ -4,6 +4,9 @@
  * Run: node --import tsx/esm scripts/verify-codex-daemon-resume.ts */
 import './lib/default-lang-zh.mjs'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { openCodexBackendSession } from '../src/backends/codex/backend.js'
 import { getLang } from '../src/i18n.js'
 import { memoryCodexChannels } from '../src/backends/codex/channels.js'
@@ -31,7 +34,9 @@ const cases: readonly {
   readonly preserveCwd?: boolean
   readonly resumeFailure?: boolean
   readonly opens?: boolean
+  readonly large?: boolean
 }[] = [
+  { label: 'large retained history', status: 'idle', large: true, opens: true },
   { label: 'idle native daemon', status: 'idle', opens: true },
   { label: 'native first-party credentials without stored OAuth', status: 'idle', firstParty: true, opens: true },
   { label: 'recorded cwd after private metadata lookup fails', status: 'idle', preserveCwd: true, opens: true },
@@ -46,6 +51,11 @@ const cases: readonly {
   { label: 'daemon rejects resume after its idle probe', status: 'idle', resumeFailure: true },
 ]
 for (const test of cases) {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-history-'))
+  const path = join(dir, 'rollout.jsonl')
+  writeFileSync(path, '{}')
+  // Sparse file: exercise selection before a frame exceeds the transport cap.
+  if (test.large) truncateSync(path, 721 * 1024 * 1024)
   const privateServer = createFakeAppServer()
   const daemon = createFakeAppServer()
   const clock = manualClock()
@@ -55,9 +65,12 @@ for (const test of cases) {
   privateServer.on('config/read', () => ({ config }))
   privateServer.on('account/read', () => ({ account: { type: 'apiKey' }, requiresOpenaiAuth: true }))
   privateServer.on('account/login/start', params => ({ type: params.type }))
-  privateServer.on('thread/read', () => { throw new FakeRpcError(-32600, 'metadata unavailable') })
+  privateServer.on('thread/read', () => {
+    if (test.large) return { thread: { id: THREAD, cwd, path } }
+    throw new FakeRpcError(-32600, 'metadata unavailable')
+  })
   privateServer.on('thread/resume', () => { throw new FakeRpcError(-32600, message) })
-  const thread = { id: THREAD, cwd, status: test.status === undefined ? {} : { type: test.status, ...(test.label.includes('approval') ? { activeFlags: ['waitingOnApproval'] } : {}) } }
+  const thread = { id: THREAD, cwd, path, status: test.status === undefined ? {} : { type: test.status, ...(test.label.includes('approval') ? { activeFlags: ['waitingOnApproval'] } : {}) } }
   daemon.on('thread/loaded/list', () => ({ data: test.loaded === false ? ['other-thread'] : [THREAD], nextCursor: null }))
   daemon.on('thread/read', () => ({ thread }))
   daemon.on('config/read', () => ({ config }))
@@ -70,9 +83,10 @@ for (const test of cases) {
       initialTurnsPage: { data: [{ id: 'saved-turn', status: 'completed', items: [
         { type: 'userMessage', id: 'saved-user', content: [{ type: 'text', text: 'persisted question' }] },
         { type: 'agentMessage', id: 'saved-answer', text: 'persisted answer', phase: 'final_answer' },
-      ] }], nextCursor: null },
+      ] }], nextCursor: 'opaque/older==' },
     }
   })
+  daemon.on('thread/turns/list', () => ({ data: [], nextCursor: null }))
   daemon.on('thread/unsubscribe', () => ({ status: 'unsubscribed' }))
   daemon.on('model/list', () => ({ data: [], nextCursor: null }))
   daemon.on('collaborationMode/list', () => ({ data: [] }))
@@ -103,6 +117,15 @@ for (const test of cases) {
     check(test.label + ': no shared credential injection or replacement thread', !daemon.requests.some(row => row.method === 'account/login/start') && ![...privateServer.requests, ...daemon.requests].some(row => row.method === 'thread/start') && ![TOKEN, API_KEY].some(secret => JSON.stringify(debug).includes(secret)))
     if (session !== undefined) {
       const history = await session.history()
+      const view = test.large ? 'summary' : 'full'
+      if (test.large) assert.equal(privateServer.requests.find(r => r.method === 'thread/read')?.params.includeTurns, false)
+      for (const server of test.large ? [privateServer, daemon] : [daemon]) {
+        const resume = server.requests.find(r => r.method === 'thread/resume')!
+        assert.equal(resume.params.excludeTurns, true)
+        assert.deepEqual(resume.params.initialTurnsPage, { limit: 20, sortDirection: 'desc', itemsView: view })
+      }
+      const older = await daemon.waitForRequest('thread/turns/list')
+      check(test.label + ': prefetch keeps the view and cursor', older.params.itemsView === view && older.params.cursor === 'opaque/older==')
       check(test.label + ': durable history survives handoff', history.some(event => event.type === 'user.message' && event.text === 'persisted question') && history.some(event => event.type === 'assistant.message' && event.blocks.some(block => block.type === 'text' && block.text === 'persisted answer')))
       check(test.label + ': configuration uses the resumed directory', session.cwd === cwd && daemon.requests.find(row => row.method === 'config/read')?.params.cwd === cwd)
       await session.dispose()
@@ -114,6 +137,7 @@ for (const test of cases) {
   } finally {
     await session?.dispose()
     await closeAllCodexHubs()
+    rmSync(dir, { recursive: true, force: true })
   }
 }
 

@@ -43,6 +43,7 @@ export interface CodexRuntime {
   readonly channelModels: Readonly<Record<string, string>>
   /** Instruction directory of this server, captured before later env edits. */
   readonly codexHome?: string
+  readonly rolloutPath?: string
   /** Store identity captured from this child, not later process env changes. */
   readonly catalogSource?: string
   readonly startNotices?: readonly string[]
@@ -95,15 +96,19 @@ export async function prepareCodexRuntime(target: OpenTarget, host: BackendHost,
   try {
     await hub.ready
     let locationKnown = true
-    if (target.kind === 'resume' && target.cwd === undefined) {
-      // Route/project configuration must be checked for the recorded thread
-      // directory, not the launcher's unrelated current directory.
+    let rolloutPath: string | undefined
+    if (target.kind === 'resume') {
+      // A caller-supplied cwd still needs the rollout size before requesting history.
       try {
         const answer = rec(await hub.call(CLIENT.threadRead, { threadId: target.sessionId, includeTurns: false }))
-        const recorded = str(rec(answer?.thread)?.cwd)
-        if (recorded === undefined || recorded === '') locationKnown = false
-        else cwd = recorded
-      } catch { locationKnown = false }
+        const thread = rec(answer?.thread)
+        rolloutPath = str(thread?.path)
+        if (target.cwd === undefined) {
+          const recorded = str(thread?.cwd)
+          if (recorded === undefined || recorded === '') locationKnown = false
+          else cwd = recorded
+        }
+      } catch { locationKnown = target.cwd !== undefined }
     }
     let config: Rec | undefined
     if (locationKnown) {
@@ -193,7 +198,7 @@ export async function prepareCodexRuntime(target: OpenTarget, host: BackendHost,
         await daemonAuth.start()
         channels.refreshConfig(daemonConfig)
         handedOff = true
-        return { hub: daemon, release: releaseDaemon, cwd: daemonCwd, executable, config: daemonConfig, auth: daemonAuth, channels, channelModels,
+        return { hub: daemon, release: releaseDaemon, cwd: daemonCwd, rolloutPath: str(thread?.path), executable, config: daemonConfig, auth: daemonAuth, channels, channelModels,
           codexHome: resolve(settings.cwd, str(daemon.info?.codexHome) || codexHomeDir(settings.env)),
         }
       } catch {
@@ -206,7 +211,7 @@ export async function prepareCodexRuntime(target: OpenTarget, host: BackendHost,
         }
       }
     }
-    return { hub, release, cwd, executable, config, auth, channels, channelModels,
+    return { hub, release, cwd, rolloutPath, executable, config, auth, channels, channelModels,
       codexHome: resolve(settings.cwd, str(hub.info?.codexHome) || codexHomeDir(settings.env)),
       catalogSource: catalogSource(settings.env, hub.info?.codexHome), ...(startNotices === undefined ? {} : { startNotices }), ...(rejoinNativeDaemon === undefined ? {} : { rejoinNativeDaemon }),
     }

@@ -8,12 +8,12 @@ import { threadOf, type CodexHub } from '../rpc/hub.js'
 import { createItemContext } from '../translate/items.js'
 import { createLiveTranslator, wakeOf, type LiveTranslator } from '../translate/live.js'
 import { replayTurns } from '../translate/replay.js'
+import { historyPageFor, INITIAL_TURNS_PAGE, type HistoryPage } from './history.js'
 
 type Child = { id: string; lane: string; parent: string; description: string; depth: number; live: LiveTranslator; activeTurn?: string; summary?: string; ended: boolean; prompt?: string; model?: string; nickname?: string; spawnId?: string }
 type Traffic = { method: string; params: Rec }
 const MAX_CHILDREN = 200
 const MAX_HELD = 128
-const HISTORY_TURNS = 20
 const LEAVES = new Set<AgentEvent['type']>(['assistant.attempt.start', 'assistant.delta', 'assistant.message', 'tool.call', 'tool.result', 'tool.progress', 'tool.output'])
 
 /** Only the child's transcript leaves enter its lane; its own turn/context
@@ -38,6 +38,7 @@ function leaf(event: AgentEvent, lane: string, agentId: string, nextSeq: () => n
 export function createCodexSubagents(deps: {
   readonly hub: Pick<CodexHub, 'call'>
   readonly cwd: string
+  readonly rootPage?: HistoryPage
   threadId(): string
   /** One monotonic sequence shared with the parent's ItemContext. */
   nextSeq(): number
@@ -85,12 +86,13 @@ export function createCodexSubagents(deps: {
   })
 
   /** Validate lineage from the authoritative thread metadata (no history scan). */
-  const ownership = async (id: string): Promise<{ parent: string; depth: number; thread: Rec }> => {
+  const ownership = async (id: string): Promise<{ parent: string; depth: number; thread: Rec; parentPage: HistoryPage }> => {
     const root = deps.threadId()
     const epoch = generation
     let next = id
     let direct: string | undefined
     let first: Rec | undefined
+    let parentPage = deps.rootPage ?? INITIAL_TURNS_PAGE
     for (let depth = 1; depth <= 8; depth += 1) {
       const response = rec(await deps.hub.call(CLIENT.threadRead, { threadId: next, includeTurns: false }))
       const thread = rec(response?.thread)
@@ -98,7 +100,8 @@ export function createCodexSubagents(deps: {
       const parent = str(thread?.parentThreadId) ?? str(spawn?.parent_thread_id)
       if (!current(root, epoch) || thread === undefined || str(thread.id) !== next || parent === undefined || parent === next) throw new Error(codexText('codex-subagent-unavailable'))
       if (first === undefined) { first = thread; direct = parent }
-      if (parent === root) return { parent: direct!, depth, thread: first }
+      if (depth === 2) parentPage = historyPageFor(str(thread.path))
+      if (parent === root) return { parent: direct!, depth, thread: first, parentPage }
       next = parent
     }
     throw new Error(codexText('codex-subagent-unavailable'))
@@ -148,7 +151,7 @@ export function createCodexSubagents(deps: {
         if (child === undefined) {
           // A child can speak before its activity notification. The parent's
           // latest page may already contain its durable spawn anchor.
-          const response = rec(await deps.hub.call(CLIENT.threadTurnsList, { threadId: owned.parent, limit: HISTORY_TURNS, sortDirection: 'desc', itemsView: 'full' }))
+          const response = rec(await deps.hub.call(CLIENT.threadTurnsList, { threadId: owned.parent, ...owned.parentPage }))
           const activity = arr(response?.data).flatMap(turn => arr(rec(turn)?.items)).map(rec)
             .find(item => item?.type === 'subAgentActivity' && item.kind === 'started' && item.agentThreadId === id)
           if (!current(root, epoch)) return undefined
@@ -216,7 +219,7 @@ export function createCodexSubagents(deps: {
       const root = deps.threadId()
       const epoch = generation
       const owned = await ownership(id)
-      const response = rec(await deps.hub.call(CLIENT.threadTurnsList, { threadId: id, limit: HISTORY_TURNS, sortDirection: 'desc', itemsView: 'full', ...(window?.sourceCursor === undefined ? {} : { cursor: window.sourceCursor }) }))
+      const response = rec(await deps.hub.call(CLIENT.threadTurnsList, { threadId: id, ...historyPageFor(str(owned.thread.path)), ...(window?.sourceCursor === undefined ? {} : { cursor: window.sourceCursor }) }))
       if (!current(root, epoch)) throw new Error(codexText('codex-subagent-unavailable'))
       const turns = [...arr(response?.data)].reverse()
       const context = createItemContext({ cwd: str(owned.thread.cwd) ?? deps.cwd, now })
