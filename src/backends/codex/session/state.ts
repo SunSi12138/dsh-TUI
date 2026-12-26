@@ -19,6 +19,7 @@ export interface CodexSessionDeps {
   readonly cwd: string
   /** Effective server home, including a captured CODEX_HOME fallback. */
   readonly codexHome?: string
+  readonly rolloutPath?: string
   readonly prefs: CodexPrefs
   readonly config?: Rec
   readonly auth?: CodexAuthRuntime

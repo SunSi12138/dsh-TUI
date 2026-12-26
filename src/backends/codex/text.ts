@@ -188,6 +188,7 @@ const texts = {
   'codex-image-too-large': { zh: '图片 {{name}} 超过 Codex 的 {{mb}} MiB 限制', en: 'Image {{name}} exceeds the Codex {{mb}} MiB limit' },
   'codex-images-too-large': { zh: '本条消息的图片总大小超过 {{mb}} MiB', en: 'The message images exceed {{mb}} MiB in total' },
   'codex-image-dimensions-refused': { zh: '图片 {{name}} 超过 {{px}} 像素限制，请缩小后重试', en: 'Image {{name}} exceeds the {{px}} pixel limit; resize it and retry' },
+  'codex-history-summary': { zh: '已加载 Codex 历史摘要，部分工具输出已省略。原始记录保留在主机上。', en: 'Loaded Codex history summaries. Some tool output is omitted. The original history remains on the host.' },
   'codex-history-fetch-failed': { zh: 'Codex 更早历史连续读取失败，暂时停止预取；可重新打开会话后重试', en: 'Earlier Codex history could not be read after three attempts; reopen the session to retry' },
   'codex-preview-image': { zh: '[图片]', en: '[Image]' },
   'codex-archive-busy': { zh: '该 Codex 会话由活动中的内部任务使用，暂时无法归档', en: 'This Codex thread is owned by an active internal worker and cannot be archived yet' },

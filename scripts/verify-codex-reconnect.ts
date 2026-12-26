@@ -4,7 +4,7 @@
  * CODEX_TEST_SOURCE_ROOT may point at an unmodified baseline for a red proof.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -26,12 +26,12 @@ let passed = 0
 const check = (name: string, ok: unknown, detail = ''): void => { assert.ok(ok, detail === '' ? name : name + '\n' + detail); passed += 1; console.log('PASS ' + name) }
 const user = { type: 'userMessage', id: 'user-item', clientId: 'client', content: [{ type: 'text', text: 'work', text_elements: [] }] }
 const command = (id: string, status: string, output: string | null = null): Rec => ({ type: 'commandExecution', id, command: 'echo ' + id, cwd: '/TMP/cwd', source: 'agent', status, commandActions: [{ type: 'unknown', command: 'echo ' + id }], aggregatedOutput: output, exitCode: output === null ? null : 0 })
-async function fixture(auth?: unknown) {
+async function fixture(auth?: unknown, path?: string) {
   const fake = createFakeAppServer()
   const clock = manualClock()
   const hub = createCodexHub({ executable: '/fake/codex', args: ['app-server'], env: {}, cwd: CWD }, { transportFactory: fake.transportFactory, clock })
   await hub.ready
-  fake.on('thread/start', () => threadAnswer())
+  fake.on('thread/start', () => threadAnswer({ thread: { id: THREAD, cwd: CWD, path, status: { type: 'idle' } } }))
   fake.on('thread/unsubscribe', () => ({}))
   fake.on('turn/interrupt', () => ({}))
   fake.on('model/list', () => ({ data: [], nextCursor: null }))
@@ -137,6 +137,24 @@ async function fixture(auth?: unknown) {
     check('missed turn keeps global sequence and lifecycle ordered', agentEventInvariantViolations(f.events, { enqueuedInputs: [{ id: 'client', beforeEvent: 0 }] }).length === 0)
   } finally { await f.close() }
 }
+// A session can outgrow the full-page budget after it was opened.
+{
+  const path = join(home, 'grown.jsonl')
+  writeFileSync(path, '{}')
+  const f = await fixture(undefined, path)
+  try {
+    truncateSync(path, 128 * 1024 * 1024)
+    const cursor = 'older+large=='
+    f.fake.on('thread/resume', () => threadAnswer({ initialTurnsPage: { data: [], nextCursor: cursor } }))
+    f.fake.on('thread/turns/list', () => ({ data: [], nextCursor: null }))
+    await f.crash()
+    const older = await f.fake.waitForRequest('thread/turns/list')
+    const resume = f.fake.requests.find(row => row.method === 'thread/resume')!
+    assert.deepEqual(resume.params.initialTurnsPage, { limit: 20, sortDirection: 'desc', itemsView: 'summary' })
+    check('reconnect: gap paging also avoids full tool output', older.params.cursor === cursor && older.params.itemsView === 'summary')
+  } finally { await f.close() }
+}
+
 // More than the first twenty resumed turns are missing. The old unfinished
 // turn is on a second page and must settle before every later turn is replayed.
 {
